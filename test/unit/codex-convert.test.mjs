@@ -30,6 +30,23 @@ test('strips client identity fields', () => {
   assert.equal(out.metadata.topic, 'keep')
 })
 
+for (const [reason, finish, stop] of [
+  ['max_output_tokens', 'length', 'max_tokens'],
+  ['content_filter', 'content_filter', 'refusal'],
+]) {
+  test(`converted clients preserve the Responses ${reason} stop`, () => {
+    const response = { status: 'incomplete', output: [], incomplete_details: { reason } }
+    const line = `data: ${JSON.stringify({ type: 'response.incomplete', response })}`
+    const chat = responsesSseToChatChunk(line)
+    assert.ok(chat.includes(`"finish_reason":"${finish}"`))
+    assert.ok(chat.endsWith('data: [DONE]\n\n'))
+    const messages = responsesSseToAnthropicEvents(line)
+    assert.ok(messages.includes(`"stop_reason":"${stop}"`))
+    assert.ok(messages.includes('event: message_stop'))
+    assert.equal(codexBodyToAnthropicMessage(response).stop_reason, stop)
+  })
+}
+
 test('chat tool turns become function_call items', () => {
   const body = chatToCodexResponses({
     model: 'gpt-5.5',
@@ -89,6 +106,15 @@ test('chat tool_choice hoists function.name onto Responses tool_choice.name', ()
   assert.equal(responsesToolChoice({ type: 'tool', name: 'get_weather' }).name, 'get_weather')
   assert.equal(responsesToolChoice({ type: 'any' }), 'required')
   assert.equal(responsesToolChoice('auto'), 'auto')
+})
+
+test('Codex Responses preserves namespaced tools inside allowed_tools', () => {
+  const choice = {
+    type: 'allowed_tools',
+    mode: 'required',
+    tools: [{ type: 'function', namespace: 'catalog', name: 'lookup' }],
+  }
+  assert.deepEqual(responsesToolChoice(choice), choice)
 })
 
 test('chat converts to responses input', () => {
@@ -162,17 +188,117 @@ test('chat and completions conversion preserve service_tier', () => {
   assert.equal(completions.body.service_tier, 'flex')
 })
 
-test('Codex hop drops max_output_tokens and keeps reasoning effort', () => {
+test('Codex hop drops top-level output token caps and keeps reasoning effort', () => {
   const converted = toCodexResponses('openai.responses', {
     model: 'gpt-5.5',
     input: 'hello',
     max_output_tokens: 8192,
+    max_completion_tokens: 4096,
     temperature: 1,
     reasoning_effort: 'high',
   })
   assert.equal(converted.body.max_output_tokens, undefined)
+  assert.equal(converted.body.max_completion_tokens, undefined)
   assert.equal(converted.body.temperature, undefined)
   assert.equal(converted.body.reasoning.effort, 'high')
+})
+
+test('new GPT family requests keep ultra reasoning through each public dialect', () => {
+  for (const [protocol, body] of [
+    ['openai.responses', { model: 'gpt-6.2-astra', input: 'hello', reasoning: { effort: 'ultra' } }],
+    [
+      'openai.chat',
+      { model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'hello' }], reasoning_effort: 'ultra' },
+    ],
+    ['openai.completions', { model: 'gpt-6.2-sol', prompt: 'hello', reasoning_effort: 'ultra' }],
+  ]) {
+    const converted = toCodexResponses(protocol, body)
+    assert.equal(converted.ok, true)
+    assert.equal(converted.body.model, body.model)
+    assert.equal(converted.body.reasoning.effort, 'ultra')
+  }
+})
+
+test('anthropic base64 image converts to input_image data url', () => {
+  const converted = toCodexResponses(
+    'anthropic.messages',
+    {
+      model: 'gpt-6.1-sol',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aaaa' } }],
+        },
+      ],
+    },
+    { anthropic_to_codex: true },
+  )
+  assert.equal(converted.ok, true)
+  assert.deepEqual(converted.body.input[0].content, [{ type: 'input_image', image_url: 'data:image/png;base64,aaaa' }])
+})
+
+test('anthropic url image converts to input_image', () => {
+  const converted = toCodexResponses(
+    'anthropic.messages',
+    {
+      model: 'gpt-6.1-sol',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/pic.png' } }],
+        },
+      ],
+    },
+    { anthropic_to_codex: true },
+  )
+  assert.equal(converted.ok, true)
+  assert.deepEqual(converted.body.input[0].content, [{ type: 'input_image', image_url: 'https://example.com/pic.png' }])
+})
+
+test('anthropic mixed text and images preserve block order', () => {
+  const converted = toCodexResponses(
+    'anthropic.messages',
+    {
+      model: 'gpt-6.1-sol',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'first' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'b64a' } },
+            { type: 'text', text: 'second' },
+            { type: 'image', source: { type: 'url', url: 'https://example.com/b.png' } },
+          ],
+        },
+      ],
+    },
+    { anthropic_to_codex: true },
+  )
+  assert.deepEqual(converted.body.input[0].content, [
+    { type: 'input_text', text: 'first' },
+    { type: 'input_image', image_url: 'data:image/jpeg;base64,b64a' },
+    { type: 'input_text', text: 'second' },
+    { type: 'input_image', image_url: 'https://example.com/b.png' },
+  ])
+})
+
+test('chat image_url still converts after anthropic image handling', () => {
+  const body = chatToCodexResponses({
+    model: 'gpt-5.5',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: 'https://openai.example/x.png' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,bbbb' } },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(body.input[0].content, [
+    { type: 'input_image', image_url: 'https://openai.example/x.png' },
+    { type: 'input_image', image_url: 'data:image/png;base64,bbbb' },
+  ])
 })
 
 test('anthropic convert stays off by default', () => {

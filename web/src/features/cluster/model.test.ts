@@ -17,8 +17,10 @@ import {
   machineCapacity,
   memoryBytes,
   NEW_SLOT_QUOTA_BYTES,
+  nodeReachable,
   remoteLink,
   remoteLinkTone,
+  removeNodeHint,
   shortNodeLabel,
   slotBucket,
   slotQuotaBytes,
@@ -100,6 +102,7 @@ function vm(partial: Partial<Vm> & Pick<Vm, 'id'>): Vm {
     status: 'running',
     schedule_state: 'on',
     account_tier: 'pro',
+    subscription_type: 'pro',
     runtime_type: 'kvm',
     machine: { memory: '2g' },
     today_cost: 0,
@@ -199,18 +202,28 @@ describe('slots', () => {
   it('sorts Max first, then by name with numbers in order', () => {
     const out = sortSlots([
       vm({ id: 'slot906' }),
-      vm({ id: 'slot2004', account_tier: 'max' }),
+      vm({ id: 'slot2004', subscription_type: 'max' }),
       vm({ id: 'Slot262' }),
-      vm({ id: 'slot2001', account_tier: 'max' }),
+      vm({ id: 'slot2001', subscription_type: 'max' }),
     ]).map((v) => v.id)
     expect(out).toEqual(['slot2001', 'slot2004', 'Slot262', 'slot906'])
     expect(
       tierSummary([
-        vm({ id: 'a', account_tier: 'max' }),
+        vm({ id: 'a', subscription_type: 'max' }),
         vm({ id: 'b' }),
         vm({ id: 'c' }),
       ])
     ).toBe('1 Max · 2 Pro')
+    expect(
+      tierSummary([
+        vm({ id: 'pro' }),
+        vm({
+          id: 'max',
+          subscription_type: 'max',
+          rate_limit_tier: 'default_claude_max_20x',
+        }),
+      ])
+    ).toBe('1 Max 20x · 1 Pro')
     expect(tierSummary([])).toBe('空')
   })
 
@@ -271,7 +284,7 @@ describe('machines', () => {
   const vms = [
     vm({
       id: 'slot2001',
-      account_tier: 'max',
+      subscription_type: 'max',
       machine: { memory: '4g' },
       today_cost: 107.24,
     }),
@@ -346,5 +359,30 @@ describe('machines', () => {
     expect(local.link).toBe('none')
     expect(local.tone.text).toBe('读不到')
     expect(local.capacity).toBeNull()
+  })
+})
+
+describe('remove node', () => {
+  const slots = [vm({ id: 'slot-a', node_id: 'node-1' })]
+
+  it('treats a node as gone only when neither SSH nor the direct link answers', () => {
+    expect(nodeReachable(api())).toBe(true)
+    expect(nodeReachable(api({ state: 'backoff' }))).toBe(false)
+    expect(nodeReachable(api({ state: 'error' }))).toBe(false)
+    expect(nodeReachable(api({ state: 'backoff', direct: directOk(20) }))).toBe(
+      true
+    )
+  })
+
+  it('points at the slot force delete only while the node is unreachable', () => {
+    expect(removeNodeHint(buildRemoteMachine(api(), []))).toBe(
+      '断开 SSH、删除本地凭证与 Docker 桥；远端容器保持运行'
+    )
+    expect(removeNodeHint(buildRemoteMachine(api(), slots))).toBe(
+      '这台上还有 1 个槽，先删掉或挪走才能移除'
+    )
+    expect(
+      removeNodeHint(buildRemoteMachine(api({ state: 'backoff' }), slots))
+    ).toContain('勾选「节点不可达」只删面板记录')
   })
 })

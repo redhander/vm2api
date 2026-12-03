@@ -126,11 +126,12 @@ export function cacheColdForAccount({
   body = null,
   now = Date.now(),
   preserveMessageCache = null,
+  ctx = null,
 } = {}) {
   const account = String(accountId || '').trim()
   const session = String(sessionId || '').trim()
   if (!account || !session || !body) return { cold: true, reason: 'unknown', prefix: null }
-  const prefix = peekCachePrefix(`${account}:${session}`, body, now, { preserveMessageCache })
+  const prefix = peekCachePrefix(`${account}:${session}`, body, now, { preserveMessageCache, ctx })
   if (!prefix) return { cold: true, reason: 'unknown', prefix: null }
   if (prefix.turn <= 1) return { cold: true, reason: 'first_turn', prefix }
   if (!prefix.confirmed) return { cold: true, reason: 'unconfirmed', prefix }
@@ -155,6 +156,7 @@ export function estimateRequestRisk(
     body,
     now,
     preserveMessageCache: quotaRequest?.preserveMessageCache,
+    ctx: quotaRequest?.bodyCtx || null,
   })
   const uncached = cache.cold ? parts.prompt : parts.lastUser
   return {
@@ -179,4 +181,15 @@ export function resolveRequestRisk(opts = {}, accountId, quota = {}) {
     threshold: largeColdThresholdOf(quota),
     quotaRequest: req,
   })
+}
+
+export function isRequestTooLargeInBand({ quotaConfig = {}, risk = null, stale = 0 } = {}) {
+  if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
+  const threshold = largeColdThresholdOf(quotaConfig)
+  const uncached = Number(risk.uncachedTokens) || 0
+  const large = risk.largeCold === true || uncached >= threshold
+  if (!large) return false
+  const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
+  const staleLarge = Number(stale) > 0 && large
+  return coldLarge || staleLarge
 }

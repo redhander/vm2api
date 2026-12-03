@@ -39,10 +39,10 @@ const vm = {
 
 const kvmArgsProjectRoot = path.join(os.tmpdir(), 'kin-kvm-run-args')
 
-function argsFor(accel) {
+function argsFor(accel, target = vm, routing = {}) {
   fs.mkdirSync(kvmArgsProjectRoot, { recursive: true })
   return buildKvmRunArgs({
-    vm,
+    vm: target,
     name: 'kin-02',
     image: 'ghcr.io/example/kin-kvm-ubuntu:24.04',
     hostName: 'guest-02',
@@ -59,8 +59,22 @@ function argsFor(accel) {
     shares: 'home,run',
     hostOf: (p) => p,
     projectRoot: kvmArgsProjectRoot,
+    routing,
   })
 }
+
+test('local KVM CPU opt-in excludes GPT and explicit or inherited CRAG', () => {
+  for (const [target, routing, enabled] of [
+    [vm, {}, true],
+    [{ ...vm, platform: 'openai', family: 'codex' }, {}, false],
+    [{ ...vm, dataplane: 'crag' }, {}, false],
+    [vm, { inference: { dataplane: 'crag' } }, false],
+    [{ ...vm, dataplane: 'wrap' }, { inference: { dataplane: 'crag' } }, true],
+  ]) {
+    const args = argsFor('tcg', target, routing)
+    assert.equal(args.includes('KIN_KVM_KERNEL_CPU_LIMIT=1'), enabled)
+  }
+})
 
 test('kvm docker run mounts slot paths, stop-timeout 30, memory overhead', () => {
   const args = argsFor('tcg')
@@ -354,4 +368,26 @@ test('writeKernelConfig uses guest socket path and runtime_kind kvm', () => {
   assert.equal(doc.socket_path, '/run/kin-guest/kernel.sock')
   assert.equal(written.socketPath, path.join(root, 'vms', 'vm-02', 'run', 'kernel.sock'))
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('kvm docker run honors slotCreationLimits pids instead of hardcoding 256', () => {
+  const highPids = { ...vm, machine: { ...vm.machine, memory: '4g', pids_limit: 640 } }
+  const args = argsFor('kvm', highPids, { slot_capacity: { enabled: false } })
+  assert.equal(args[args.indexOf('--pids-limit') + 1], '640')
+
+  const max20 = {
+    ...vm,
+    machine: { ...vm.machine, memory: '4g' },
+    claude: { rate_limit_tier: 'default_claude_max_20x' },
+    policy: { sessionSlots: 8, sessionSlotsOverride: true },
+  }
+  const planArgs = argsFor('kvm', max20, {})
+  assert.equal(planArgs[planArgs.indexOf('--pids-limit') + 1], '640')
+})
+
+test('kvm cloud-init user-data masks systemd-time-wait-sync in bootcmd', () => {
+  const userData = fs.readFileSync(path.resolve('docker/kin-kvm/guest/user-data'), 'utf8')
+  assert.match(userData, /^#cloud-config\b/m)
+  assert.match(userData, /^bootcmd:/m)
+  assert.match(userData, /systemctl mask --now --no-block systemd-time-wait-sync\.service/)
 })

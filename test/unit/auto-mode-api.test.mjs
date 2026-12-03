@@ -82,13 +82,11 @@ test('API classifier backend preserves contract, rejects model substitution and 
   const run = () =>
     runApiInference({
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          upstream_model: selectedModel,
-          key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        upstream_model: selectedModel,
+        key: { id: 'fixture', api_key: 'fixture-key' },
       },
       store: {},
       inbound: input,
@@ -190,24 +188,23 @@ test('native Anthropic API backend forwards safeguards and caller protocol heade
   const common = {
     req,
     cfg: { paths: { data: temp } },
-    scheduler: {
-      pick: () => ({
-        ok: true,
-        endpoint: {
-          id: 'fixture',
-          kind: 'claude',
-          protocol: 'anthropic',
-          base_url: 'https://fixture.invalid',
-          headers: { 'Anthropic-Beta': 'endpoint-default' },
-        },
-        upstream_model: body.model,
-        key: { id: 'fixture', api_key: 'fixture-key' },
-      }),
+    picked: {
+      ok: true,
+      endpoint: {
+        id: 'fixture',
+        kind: 'claude',
+        protocol: 'anthropic',
+        base_url: 'https://fixture.invalid',
+        headers: { 'Anthropic-Beta': 'endpoint-default' },
+      },
+      upstream_model: body.model,
+      key: { id: 'fixture', api_key: 'fixture-key' },
     },
     store: {},
     protocol: 'anthropic.messages',
     inbound: body,
     convertedBody: converted,
+    officialTraffic: true,
     converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
     timeoutMs: 3000,
   }
@@ -261,36 +258,36 @@ test('native Anthropic API backend keeps endpoint headers and applies the 1M pol
   await new Promise((resolve) => server.listen(path.join(temp, 'run', 'api-kernel.sock'), resolve))
   t.after(() => new Promise((resolve) => server.close(resolve)))
 
+  const callerUa = 'claude-cli/2.1.278 (external, sdk-cli)'
   const run = (model, endpointHeaders) => {
     const body = { model, max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }
     return runApiInference({
       req: {
         headers: {
           'anthropic-beta': 'oauth-2025-04-20,context-1m-2025-08-07,future-beta',
-          'user-agent': 'claude-cli/2.1.278 (external, sdk-cli)',
+          'user-agent': callerUa,
           'x-app': 'cli',
         },
       },
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: {
-            id: 'fixture',
-            kind: 'custom',
-            protocol: 'anthropic',
-            auth_scheme: 'bearer',
-            base_url: 'https://fixture.invalid',
-            headers: endpointHeaders,
-          },
-          upstream_model: model,
-          key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
+      picked: {
+        ok: true,
+        endpoint: {
+          id: 'fixture',
+          kind: 'custom',
+          protocol: 'anthropic',
+          auth_scheme: 'bearer',
+          base_url: 'https://fixture.invalid',
+          headers: endpointHeaders,
+        },
+        upstream_model: model,
+        key: { id: 'fixture', api_key: 'fixture-key' },
       },
       store: {},
       protocol: 'anthropic.messages',
       inbound: body,
       convertedBody: toClaudeMessages('anthropic.messages', body, { rewrite: false }).claude,
+      officialTraffic: true,
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
       clientStream: false,
       timeoutMs: 3000,
@@ -314,6 +311,6 @@ test('native Anthropic API backend keeps endpoint headers and applies the 1M pol
   // Caller UA stays off the wire unless passthrough is on.
   assert.equal((await run('claude-sonnet-5', {})).ok, true)
   assert.equal(envelope.headers['anthropic-beta'], 'oauth-2025-04-20,context-1m-2025-08-07,future-beta')
-  assert.equal(envelope.headers['user-agent'], 'claude-cli/2.1.303 (external, sdk-cli)')
-  assert.doesNotMatch(String(envelope.headers['user-agent']), /2\.1\.278/)
+  assert.match(envelope.headers['user-agent'], /^claude-cli\//)
+  assert.notEqual(envelope.headers['user-agent'], callerUa)
 })

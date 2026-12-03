@@ -5,6 +5,7 @@ import {
   prepareOutboundEnvelope,
   stripCliOwnedSystem,
 } from '../../src/lib/protocol/outbound-attempt.mjs'
+import { validateCacheBreakpoints } from '../../src/lib/protocol/cache-ttl.mjs'
 import {
   applyCrsUnofficialPersona,
   CRS_OFFICIAL_SYSTEM,
@@ -12,6 +13,33 @@ import {
   parkableSystemText,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT } from '../../src/lib/identity/official-cc-system-2.1.241.mjs'
+
+test('CLI zero preserves explicit caller TTLs and fills omitted TTLs from platform default', () => {
+  for (const controls of [
+    [{ type: 'ephemeral', ttl: '1h' }],
+    [{ type: 'ephemeral', ttl: '5m' }],
+    [{ type: 'ephemeral' }],
+    [
+      { type: 'ephemeral', ttl: '1h' },
+      { type: 'ephemeral', ttl: '5m' },
+    ],
+  ]) {
+    const input = {
+      model: 'claude-sonnet-5',
+      system: controls.map((cache_control) => ({ type: 'text', text: 'cached', cache_control })),
+      messages: [{ role: 'user', content: 'hello' }],
+    }
+    const before = structuredClone(input)
+    for (const cacheTtl of ['5m', '1h']) {
+      const body = prepareCliHopBody(input, { personaPreset: 'zero', cacheTtl })
+      assert.deepEqual(
+        body.system.map((block) => block.cache_control),
+        controls.map((control) => (control.ttl ? control : { ...control, ttl: cacheTtl })),
+      )
+    }
+    assert.deepEqual(input, before)
+  }
+})
 
 test('prepareCliHopBody drops metadata and CLI-owned system but keeps official agent leftover', () => {
   const body = prepareCliHopBody({
@@ -112,7 +140,7 @@ test('environment opt-out prevents HTTP slot selection from overwriting caller t
   assert.deepEqual(body.system, [{ type: 'text', text: caller }])
 })
 
-test('cli-hop passthrough rejects invalid caller markers instead of repairing them', () => {
+test('cli-hop passthrough auto-repairs invalid caller markers instead of violently rejecting', () => {
   const request = (content) => ({
     model: 'claude-opus-5-5',
     messages: [{ role: 'user', content }],
@@ -127,14 +155,8 @@ test('cli-hop passthrough rejects invalid caller markers instead of repairing th
   ]) {
     const input = request(content)
     const before = structuredClone(input)
-    assert.throws(
-      () => prepareCliHopBody(input, { preserveSystem: true }),
-      (error) => {
-        assert.equal(error.status, 400)
-        assert.equal(error.body.error.code, 'invalid_cache_control')
-        return true
-      },
-    )
+    const out = prepareCliHopBody(input, { preserveSystem: true })
+    assert.doesNotThrow(() => validateCacheBreakpoints(out))
     assert.deepEqual(input, before)
   }
 })

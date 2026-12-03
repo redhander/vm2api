@@ -1,12 +1,27 @@
 export type KernelDataplane = 'wrap' | 'cc' | 'crag'
 
-export const HOP_TRANSPORT_LABEL = 'Rust · cli-hop'
+export function kernelRouteLabel(
+  dataplane: unknown,
+  cragVersion?: unknown
+): string {
+  if (dataplane === 'crag' && cragVersion === 'v2') return 'CRAG v2 原生 worker'
+  if (dataplane === 'crag') return 'CRAG（旧配置已退役）'
+  if (dataplane === 'cc') return 'wrap kernel（旧 cc 配置已退役）'
+  return 'cli-node + wrap kernel'
+}
 
-export const DATAPLANE_HINT =
-  '运输固定 Rust cli-hop。cli-node + kernel 是默认（一进程 20 native 槽）；cc-node + kernel 用同一份 wrap kernel；crag + cc-node 用 crag kernel，claude_bin 指向仓内 cc-node。'
-
-export function dataplaneLabel(value: unknown): string {
-  if (value === 'crag') return 'crag + cc-node'
-  if (value === 'cc') return 'cc-node + kernel'
-  return 'cli-node + kernel'
+export function kernelRouteHint(
+  dataplane: unknown,
+  cragVersion?: unknown
+): string {
+  if (dataplane === 'crag' && cragVersion === 'v2') {
+    return '运行原生 CRAG worker，不用 cli-node，也不经 cli-hop。'
+  }
+  if (dataplane === 'crag') {
+    return '该槽保留旧版 CRAG 配置；当前版本已退役 legacy 兼容内核，请在内核页重装 CRAG。'
+  }
+  if (dataplane === 'cc') {
+    return '该槽保留旧 cc 配置；cc-node 已退役，建议在内核页切至 CRAG 或 cli-node + wrap kernel。'
+  }
+  return 'cli-node 路线：claude_bin 是 cli-node，内核是 wrap kin-kernel，推理走 cli-hop。'
 }

@@ -323,29 +323,40 @@ test('GPT vm detail exposes codex_health and hides Claude kernel/official_cc', a
   })
 })
 
-test('VM list exposes the Claude unit circuit and reset closes it', async (t) => {
-  const { unitCircuit } = await import('../../src/lib/pool/unit-circuit.mjs')
+test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unrests the Rust node', async (t) => {
   const { resetVmCircuit } = await import('../../src/lib/admin/panel-api.mjs')
   const project = tmpDir()
-  t.after(() => {
-    unitCircuit.reset('acct-circuit')
-    fs.rmSync(project, { recursive: true, force: true })
-  })
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
   writeVm(project, { id: 'vm-c1', name: 'c1', claude: { account_uuid: 'acct-circuit' } })
   writeVm(project, { id: 'vm-x1', name: 'x1', platform: 'openai', family: 'codex' })
-  for (let i = 0; i < unitCircuit.failureThreshold; i++) unitCircuit.recordFailure('acct-circuit')
   const cfg = { paths: { project } }
-  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+  const until = Date.now() + 45_000
+  const nodePenalties = new Map([['vm-c1', { until, reason: 'upstream_500', ladder_step: 2 }]])
+  const unrested = []
+  const poolScheduler = {
+    nodePenalties: () => nodePenalties,
+    unrestVmNode: (vmId) => {
+      unrested.push(vmId)
+      nodePenalties.delete(vmId)
+      return true
+    },
+  }
+  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), poolScheduler, routingConfig: {} })
   const claude = listed.data.items.find((item) => item.id === 'vm-c1')
   assert.equal(claude.circuit.state, 'open')
+  assert.equal(claude.circuit.source, 'rust_scheduler')
   assert.equal(claude.circuit.account_id, 'acct-circuit')
-  assert.ok(claude.circuit.open_until > Date.now())
+  assert.equal(claude.circuit.failures, 2)
+  assert.equal(claude.circuit.open_until, until)
   assert.equal(listed.data.items.find((item) => item.id === 'vm-x1').circuit, null)
 
-  const reset = resetVmCircuit({ cfg, id: 'vm-c1' })
+  const reset = resetVmCircuit({ cfg, poolScheduler, id: 'vm-c1' })
   assert.equal(reset.ok, true)
+  assert.deepEqual(unrested, ['vm-c1'])
+  assert.equal(reset.data.unrested, true)
   assert.equal(reset.data.circuit.state, 'closed')
   assert.equal(reset.data.circuit.failures, 0)
+  assert.equal(reset.data.circuit.source, 'rust_scheduler')
   assert.equal(resetVmCircuit({ cfg, id: 'nope' }).status, 404)
 })
 
@@ -473,4 +484,88 @@ test('local proxy node labels are present for admin and absent for tenant', asyn
   )
   assert.equal(tenantAlloc.node_name, undefined)
   assert.equal(tenantAlloc.bound_vm_ids, undefined)
+})
+
+function countingQuota(accounts) {
+  const calls = { snapshot: 0 }
+  return {
+    calls,
+    quota: {
+      config: { safety_ratio: 0.95 },
+      // A real pool has one, and findRuntime only reaches findAccount when it does.
+      runtimeRepo: { get: () => null },
+      snapshot: () => {
+        calls.snapshot++
+        return { accounts, safety_ratio: 0.95 }
+      },
+    },
+  }
+}
+
+// Each slot used to pull its own account snapshot twice (findAccount, then
+// findRuntime calling findAccount again), so a list of N slots re-read the whole
+// account table 2N+1 times and ran its per-account SQL just as often (#1043).
+const window5h = { utilization: 0.12, status: 'allowed', reset: null }
+const SNAPSHOT_ACCOUNTS = [
+  { account_id: 'uuid-a', vm_id: 'vm-a', email: 'a@slot.test', unified: { '5h': window5h } },
+  { account_id: 'vm-b', vm_id: 'vm-b', email: 'b@slot.test', unified: { '5h': window5h } },
+  { account_id: 'uuid-c', vm_id: 'vm-c', email: 'c@slot.test', unified: { '5h': window5h } },
+]
+
+function snapshotProject() {
+  const project = tmpDir()
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, { id: 'vm-a', status: 'stopped', claude: {}, account_uuid: 'uuid-a' })
+  writeVm(project, { id: 'vm-b', status: 'stopped', claude: {} })
+  writeVm(project, { id: 'vm-c', status: 'stopped', claude: {}, account_uuid: 'uuid-c' })
+  return { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+}
+
+test('a slot list reads one account snapshot and keeps the same match (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const listed = await buildVmList({ cfg, accountQuota: quota, routingConfig: {} })
+  assert.equal(listed.ok, true)
+  assert.equal(calls.snapshot, 1, '三个槽位只读一份账户快照')
+  // UUID-keyed and VM-keyed rows both still resolve to their own account.
+  assert.deepEqual(
+    listed.data.items.map((item) => [item.id, item.email]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['vm-a', 'a@slot.test'],
+      ['vm-b', 'b@slot.test'],
+      ['vm-c', 'c@slot.test'],
+    ],
+  )
+})
+
+test('a dashboard reads one account snapshot for its slots and its account summary (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const dash = await buildDashboard({
+    cfg,
+    accountQuota: quota,
+    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
+    routingConfig: { quota: { safety_ratio: 0.95 } },
+    stats: {},
+    proxyPool: null,
+  })
+  assert.equal(dash.ok, true)
+  assert.equal(calls.snapshot, 1, '槽位列表和账户汇总共用同一份快照')
+  assert.deepEqual(
+    dash.data.vms.map((item) => [item.id, item.email]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['vm-a', 'a@slot.test'],
+      ['vm-b', 'b@slot.test'],
+      ['vm-c', 'c@slot.test'],
+    ],
+  )
+})
+
+test('a single slot detail reads one account snapshot (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const detail = await buildVmDetail({ cfg, accountQuota: quota, id: 'vm-a' })
+  assert.equal(detail.ok, true)
+  assert.equal(detail.data.vm.email, 'a@slot.test')
+  assert.equal(calls.snapshot, 1)
 })

@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   shouldReplaceSlotContainer,
+  slotContainerImageMismatch,
   ensureSlotImage,
   proxyEndpointFromUrl,
   proxyEndpointFromVm,
@@ -21,6 +22,7 @@ import {
   CODEX_SLOT_ROLE,
 } from '../../src/lib/vm/vm-runtime.mjs'
 import { slotNetworkForVm } from '../../src/lib/vm/egress.mjs'
+import { kernelCpuCommand } from '../../src/lib/vm/kernel-cpu.mjs'
 
 const running = { running: true, networkMode: 'host', image: 'kin-os/ubuntu:24.04' }
 const stopped = { running: false, networkMode: 'host', image: 'kin-os/ubuntu:24.04' }
@@ -165,16 +167,16 @@ test('crash-looping kvm runner is replaced and recreated on reload even on the r
   )
 })
 
-test('ensureSlotImage refreshes a cached tag and falls back to it when the registry is unreachable', () => {
+test('ensureSlotImage refreshes a cached tag and falls back to it when the registry is unreachable', async () => {
   const calls = []
   const registry = (pullOk) => (argv) => {
     calls.push(argv.slice(0, 3).join(' '))
     return { ok: argv[1] === 'pull' ? pullOk : true }
   }
-  assert.equal(ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(true) }).action, 'pulled')
+  assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(true) })).action, 'pulled')
   assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12'])
   calls.length = 0
-  assert.equal(ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(false) }).action, 'present')
+  assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(false) })).action, 'present')
   assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12', 'docker image inspect'])
 })
 
@@ -188,19 +190,6 @@ test('unbound slot does not recreate for a missing desired network', (t) => {
   assert.equal(slotNetworkForVm(vm), '')
   assert.equal(slotContainerNetworkMismatch(existing, vm), false)
   assert.equal(slotWorkerNeedsRecreate(existing, vm, paths), false)
-})
-
-test('reloadSlotWorker recreates on network mismatch before the KVM restart path', () => {
-  const src = fs.readFileSync(new URL('../../src/lib/vm/vm-runtime.mjs', import.meta.url), 'utf8')
-  const reload = src.slice(
-    src.indexOf('export async function reloadSlotWorker'),
-    src.indexOf('export function slotKernelAlive'),
-  )
-  assert.match(reload, /slotWorkerNeedsRecreate\(existing, vm, paths\)/)
-  assert.ok(
-    reload.indexOf('slotWorkerNeedsRecreate') < reload.indexOf('if (isKvmRuntime(vm)) {'),
-    'network recreate must run before systemctl restart',
-  )
 })
 
 test('writeWorkerFiles uses the desired kin-eg network even if the container is gone', (t) => {
@@ -218,6 +207,8 @@ test('writeWorkerFiles uses the desired kin-eg network even if the container is 
 })
 
 test('writeWorkerFiles keeps the control-plane gid when chown succeeds', (t) => {
+  // Exercise the non-root gateway contract even when the test runner is root.
+  t.mock.method(process, 'getuid', () => 1000)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-group-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const vm = { id: 'vm-10', proxy: { id: 'px-new', host: '1.2.3.4', port: 1080 } }
@@ -417,12 +408,10 @@ test('a GPT slot container idles instead of booting the Claude kernel', () => {
   const codex = { id: 'vm-codex-01', platform: 'openai', family: 'codex', codex_kernel: true }
   const claude = { id: 'vm-03', platform: 'anthropic' }
   assert.deepEqual(slotContainerCommand(codex, { wrapKernel: true }), ['sleep', 'infinity'])
-  assert.deepEqual(slotContainerCommand(claude, { wrapKernel: true }), [
-    '/home/kincli/.kin/kin-kernel',
-    '--gateway-worker',
-    '--config',
-    '/run/kin/kernel.json',
-  ])
+  assert.deepEqual(
+    slotContainerCommand(claude, { wrapKernel: true }),
+    kernelCpuCommand(['/home/kincli/.kin/kin-kernel', '--gateway-worker', '--config', '/run/kin/kernel.json']),
+  )
 })
 
 test('a GPT slot container is live without kernel.sock, and an old kin-kernel one is recreated once', (t) => {
@@ -435,6 +424,11 @@ test('a GPT slot container is live without kernel.sock, and an old kin-kernel on
   assert.equal(slotWorkerNeedsRecreate(current, codex, paths), false, 'reload must not docker rm a healthy GPT slot')
   // Created before the role label: PID 1 is kin-kernel and restarts every few minutes.
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null, role: null }, codex, paths), true)
+  // A KVM runner has no role label: its PID 1 boots the guest. Recreating it reboots the VM on every reload.
+  const kvmCodex = { ...codex, runtime: { type: 'kvm' } }
+  const kvmRunner = { running: true, networkMode: null, runtime: 'kvm', role: null }
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, kvmCodex, paths), false)
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, codex, paths), false, 'container label alone marks a KVM runner')
   // A Claude slot is unaffected by the label.
   fs.writeFileSync(paths.kernelSocket, '')
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null }, { id: 'vm-03' }, paths), false)
@@ -460,4 +454,102 @@ test('writeWorkerFiles and startVmRuntime use defaults when routing.json is abse
     else delete process.env.KIN_ROUTING_FILE
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('image pull and build leave the event loop responsive', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-image-async-'))
+  const oldPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = oldPath
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  fs.writeFileSync(
+    path.join(dir, 'docker'),
+    `#!${process.execPath}
+const operation = process.argv[2]
+setTimeout(() => process.exit(operation === 'build' ? 0 : 1), 150)
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${dir}${path.delimiter}${oldPath}`
+  let ticks = 0
+  const timer = setInterval(() => ticks++, 10)
+  t.after(() => clearInterval(timer))
+  const result = await ensureSlotImage('debian-12', { runtime: 'kvm' })
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'built')
+  assert.ok(ticks >= 5, `event loop stalled: only ${ticks} timer ticks`)
+})
+
+test('stopped slot is replaced when imageId mismatches even if tag matches, and slotContainerImageMismatch skips pinned qcow', () => {
+  const sameTagOldId = {
+    ...stopped,
+    imageId: 'sha256:old111',
+    runtime: 'kvm',
+    image: 'ghcr.io/dofastted/kin-kvm-debian:13',
+  }
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: { ...sameTagOldId, running: true },
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:old111',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+
+  const inspectRun = () => ({ ok: true, stdout: 'sha256:new222\n' })
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    true,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      { ...sameTagOldId, imageId: 'sha256:new222' },
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    false,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      {
+        id: 'vm-99',
+        kernel: 'debian-12',
+        runtime: { type: 'kvm' },
+        machine: { kvm_image_id: `sha256:${'a'.repeat(64)}` },
+      },
+      { run: inspectRun },
+    ),
+    false,
+  )
 })

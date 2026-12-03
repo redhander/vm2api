@@ -4,7 +4,7 @@ import { api } from '@/lib/api'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { type SlashCommand, WsTerminal } from '@/components/ws-terminal'
+import { type SlashCommand, WsTerminal } from '@/components/ws-terminal-lazy'
 import { probeSourceLabel } from '@/features/vm/probe-status'
 
 const RED = '\x1b[31m'
@@ -30,7 +30,7 @@ type UsageProbe = {
   source?: string
   via?: string | null
   probed_at?: string
-  account_tier?: string | null
+  subscription_type?: string | null
   five_hour?: UsageWindow
   seven_day?: UsageWindow
   seven_day_oi?: UsageWindow
@@ -67,7 +67,7 @@ function windowRow(label: string, w: UsageWindow): string {
 
 function usageLines(p: UsageProbe): string[] {
   const meta = [
-    p.account_tier ? `层级 ${p.account_tier}` : null,
+    p.subscription_type ? `套餐 ${p.subscription_type}` : null,
     `来源 ${probeSourceLabel(p.source)}${p.via ? ` · ${p.via}` : ''}`,
     fmtResetClock(p.probed_at),
   ]
@@ -127,7 +127,21 @@ export function VmShellCard({
   const commands = useMemo<SlashCommand[]>(
     () => [
       {
+        name: '/sync',
+        desc: '将面板凭证同步给 VM 原生 CC',
+        run: async () => {
+          await postVm(id, '/credentials/sync')
+          onChanged()
+          return ['  凭证已同步；新启动的 Claude Code 将使用当前凭证']
+        },
+      },
+      {
         name: '/usage',
+        desc: '打开本槽 CRAG 原生 Claude Code 的用量',
+        input: 'usage',
+      },
+      {
+        name: '/probe',
         desc: '查看用量（同「探测」）',
         run: async () => {
           const probe = await postVm<UsageProbe>(id, '/probe')
@@ -137,7 +151,7 @@ export function VmShellCard({
       },
       {
         name: '/wrap',
-        desc: '重装 wrap-cli 并重启 kernel',
+        desc: '重装 kernel 与 cli-node 并重启（API：/wrap-cli/repair）',
         run: async () => {
           const r = await postVm<{
             wrap?: {
@@ -149,7 +163,7 @@ export function VmShellCard({
           }>(id, '/wrap-cli/repair')
           onChanged()
           return [
-            `  wrap-cli  ${GREEN}✓${RESET} ${[
+            `  runtime   ${GREEN}✓${RESET} ${[
               flag('kin-kernel', r.wrap?.kernel_bin),
               flag('wrapper', r.wrap?.wrapper),
               flag('glibc shim', r.wrap?.glibc_shim),
@@ -193,6 +207,7 @@ export function VmShellCard({
         {open ? (
           <div className='h-[420px]'>
             <WsTerminal
+              key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}
               commands={commands}
@@ -205,8 +220,9 @@ export function VmShellCard({
             </Button>
             <span className='text-xs text-muted-foreground'>
               进入 <span className='font-mono'>{container || id}</span>{' '}
-              容器，启动时打印系统特征；空行输入{' '}
-              <span className='font-mono'>/help</span> 查看快捷指令
+              容器，终端使用 CRAG 包内原生 CC。凭证自动同步，也可输入 /sync
+              手动修复链接。空行输入 <span className='font-mono'>/help</span>{' '}
+              查看快捷指令
             </span>
           </div>
         )}

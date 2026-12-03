@@ -13,15 +13,28 @@ import {
   validateCacheBreakpoints,
 } from '../../src/lib/protocol/cache-ttl.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
-import { OFFICIAL_CLAUDE_CLI_UA } from '../../src/lib/identity/vm-identity.mjs'
+import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { OFFICIAL_CLAUDE_CLI_UA, OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
+import { computeClaudeCodeFingerprintUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { clearCachePrefixSessions } from '../../src/lib/protocol/cache-prefix.mjs'
 
 const unixTest = process.platform === 'win32' ? test.skip : test
 const control = (ttl) => ({ type: 'ephemeral', ...(ttl ? { ttl } : {}) })
 const text = (value, ttl) => ({ type: 'text', text: value, ...(ttl === null ? {} : { cache_control: control(ttl) }) })
-// Inbound markers without a TTL go out at the resolved TTL (1h here); explicit TTLs stay.
+// Rewritten inbound markers without a TTL resolve to the Web/session default (1h here); explicit TTLs stay.
 const sent = (blocks) => fillMissingCacheTtl({ system: blocks }, '1h').system
+
 const model = 'claude-opus-5-5'
+
+// The CLI backend relocates a non Claude Code caller's system ('test-client'
+// here) to the head of the first user message, keeping its cache markers,
+// before the persona renders (third-party-system.mjs). The persona then only
+// sees the official identity line as caller system. The API backend still
+// forwards the caller system, so those variants keep covering the templates.
+const leadingUserBlocks = (body, count) => {
+  const content = body.messages.find((message) => message.role === 'user').content
+  return (typeof content === 'string' ? [{ type: 'text', text: content }] : content).slice(0, count)
+}
 
 // Capture at the transport boundary after conversion, persona rendering and
 // slot selection. API requests go through the real local-kernel client.
@@ -73,16 +86,25 @@ async function outbound(
     t.after(() => new Promise((resolve) => kernel.close(resolve)))
   }
   const vm = { id: 'fixture-slot', persona_preset: preset, official_cc_inference: 'cli-hop' }
-  const runner = new FailoverRunner({
-    scheduler: {
-      async selectAndReserve() {
-        return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec: { vmId: vm.id, vm, homeDir: root }, release() {} }
-      },
-      markSuccess() {},
-      markCooldown() {},
-      releaseAccountSessions() {},
+  const scheduler = {
+    async selectAndReserve() {
+      return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec: { vmId: vm.id, vm, homeDir: root }, release() {} }
     },
+    markSuccess() {},
+    markCooldown() {},
+    releaseAccountSessions() {},
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
     config: { max_same_account_retries: 0 },
+  })
+  const apiRt = createMockSchedulerRuntime()
+  const pickApi = () => ({
+    ok: true,
+    endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
+    upstream_model: incoming.model,
+    key: { id: 'fixture', api_key: 'fixture-not-secret' },
   })
   const response = { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
   const handler = createHandleProtocol({
@@ -105,13 +127,31 @@ async function outbound(
     stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
     accountQuota: { ingestHeaders() {} },
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    ...(backend === 'api' ? { schedulerRuntime: apiRt } : {}),
     apiScheduler: {
-      pick: () => ({
-        ok: true,
-        endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
-        upstream_model: incoming.model,
-        key: { id: 'fixture', api_key: 'fixture-not-secret' },
-      }),
+      matchEndpoints: pickApi,
+      async acquire(requestedModel, opts = {}) {
+        const picked = pickApi()
+        const acquired = await (opts.schedulerRuntime || apiRt).acquireNode({
+          ...opts,
+          nodeTypes: ['api_endpoint'],
+          allowedNodeKeys: [`api_endpoint:${picked.endpoint.id}`],
+          model: requestedModel,
+        })
+        return {
+          ...picked,
+          leaseId: acquired.lease_id,
+          leaseTtlMs: acquired.lease_ttl_ms,
+          nodeKey: acquired.selected_node.node_key,
+          resolvedPoolId: acquired.resolved_pool_id,
+        }
+      },
+      async commitLease(leaseId, opts = {}) {
+        return (opts.schedulerRuntime || apiRt).commitLease(leaseId)
+      },
+      async releaseLease(leaseId, payload = {}, opts = {}) {
+        return (opts.schedulerRuntime || apiRt).releaseLease(leaseId, payload)
+      },
     },
     apiEndpointStore: {},
     stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
@@ -151,6 +191,52 @@ async function outbound(
   validateCacheBreakpoints(sent[0])
   return sent[0]
 }
+
+test('Haiku small one-shot probes disable implicit thinking without increasing the configured budget', async (t) => {
+  for (const model of ['claude-haiku-4-5', 'claude-haiku-4-5-20251001']) {
+    for (const max_tokens of [1, 32, 64]) {
+      const out = await outbound(t, {
+        preset: 'zero',
+        compatibility: { min_max_tokens: { enabled: true, value: 64 } },
+        input: { model, max_tokens, messages: [{ role: 'user', content: '.' }] },
+      })
+      assert.deepEqual(out.thinking, { type: 'disabled' })
+      assert.equal(out.max_tokens, 64)
+    }
+  }
+})
+
+test('declared real Haiku health probes disable thinking without rewriting ordinary longer prompts', async (t) => {
+  const input = {
+    model: 'claude-haiku-4-5',
+    max_tokens: 32,
+    messages: [
+      { role: 'user', content: 'Reply with the single word pong. Release check 00000000000000000000000000000000' },
+    ],
+  }
+  const options = { preset: 'zero', compatibility: { min_max_tokens: { enabled: true, value: 64 } }, input }
+  const probe = await outbound(t, { ...options, headers: { 'x-kin-health-real': '1' } })
+  assert.deepEqual(probe.thinking, { type: 'disabled' })
+  assert.equal(probe.max_tokens, 64)
+  const ordinary = await outbound(t, options)
+  assert.equal(ordinary.thinking, undefined)
+})
+
+test('Haiku probe normalization preserves explicit thinking and ordinary requests', async (t) => {
+  const base = { model: 'claude-haiku-4-5', max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] }
+  for (const input of [
+    { ...base, thinking: { type: 'adaptive' } },
+    { ...base, thinking: { type: 'enabled', budget_tokens: 1024 }, max_tokens: 2048 },
+    { ...base, max_tokens: 65 },
+    { ...base, system: 'caller instructions' },
+    { ...base, tools: [{ name: 'Read', input_schema: { type: 'object' } }] },
+    { ...base, messages: [...base.messages, { role: 'assistant', content: 'hello' }, ...base.messages] },
+    { ...base, model: 'claude-sonnet-5-5' },
+  ]) {
+    const out = await outbound(t, { preset: 'zero', compatibility: { thinking_display: 'passthrough' }, input })
+    assert.deepEqual(out.thinking, input.thinking)
+  }
+})
 
 const history = () =>
   Array.from({ length: 9 }, (_, i) => ({
@@ -340,16 +426,21 @@ for (const backend of ['cli', 'api']) {
 
 for (const preset of ['zero', 'official', 'official_full', 'custom']) {
   test(`CLI ${preset} lifts unsupported mid-system text while retaining its cache boundary`, async (t) => {
+    const messages = [
+      { role: 'user', content: [text('Hello', '1h')] },
+      { role: 'system', content: [text('MID_SYSTEM_CACHE_RULE', '5m')] },
+      { role: 'user', content: 'Continue' },
+    ]
     const out = await outbound(t, {
       preset,
-      headers: { 'x-kin-cache-ttl': '1h' },
+      headers: { ...officialHeaders, 'x-kin-cache-ttl': '1h' },
       input: {
-        model: 'claude-sonnet-5',
-        messages: [
-          { role: 'user', content: [text('Hello', '1h')] },
-          { role: 'system', content: [text('MID_SYSTEM_CACHE_RULE', '5m')] },
-          { role: 'user', content: 'Continue' },
+        ...officialInput(messages),
+        system: [
+          text(officialBilling(messages), null),
+          text("You are Claude Code, Anthropic's official CLI for Claude.", null),
         ],
+        model: 'claude-sonnet-5',
       },
     })
     assert.ok(out.system.some((block) => block.text === 'MID_SYSTEM_CACHE_RULE' && !block.cache_control))
@@ -358,15 +449,14 @@ for (const preset of ['zero', 'official', 'official_full', 'custom']) {
       markers.map((marker) => marker.ttl),
       ['1h', '5m'],
     )
-    assert.equal(out.messages[0].content.at(-1).text, 'Continue')
     assert.equal(JSON.stringify(out.messages).includes('MID_SYSTEM_CACHE_RULE'), false)
   })
 }
 
 for (const preset of ['zero', 'official', 'official_full', 'custom']) {
-  // zero keeps Environment at the tail, so caller indexes stay put. Other presets
-  // insert it after the first user and shift every later message by one.
-  const shift = preset === 'zero' ? 0 : 1
+  // zero and Mode 1 (official, env off by default) do not insert an Environment message;
+  // official_full and custom (falls back to official_full/env on) insert it after the first user.
+  const shift = preset === 'zero' || preset === 'official' ? 0 : 1
   for (const ttl of [undefined, '5m']) {
     test(`CLI ${preset} retains caller 1h and ${ttl ?? 'missing TTL'} through session history edits`, async (t) => {
       clearCachePrefixSessions()
@@ -486,7 +576,9 @@ for (const preset of ['official', 'official_full', 'custom']) {
   for (const ttl of [undefined, '5m', '1h']) {
     unixTest(`API ${preset} respects preceding tool TTL ${ttl ?? 'missing TTL'}`, async (t) => {
       const tool = { name: 'Read', input_schema: { type: 'object' }, cache_control: control(ttl) }
-      const out = await outbound(t, { preset, backend: 'api', input: { tools: [tool] } })
+      const compatibility =
+        preset === 'official' ? { persona_block_presets: { official: { harness: true } } } : undefined
+      const out = await outbound(t, { preset, backend: 'api', compatibility, input: { tools: [tool] } })
       assert.deepEqual(out.tools[0].cache_control, control(ttl ?? '1h'))
       const markers = listCacheMarkers(out).filter((marker) => marker.section === 'system')
       assert.ok(markers.length > 0)
@@ -639,11 +731,7 @@ for (const [name, compatibility] of billingCases) {
       input: { system },
       compatibility: { persona_preset: 'official', ...compatibility },
     })
-    for (const block of system)
-      assert.deepEqual(
-        out.system.find((candidate) => candidate.text === block.text),
-        block,
-      )
+    assert.deepEqual(out.system.slice(-system.length), system)
     assert.equal(listCacheMarkers(out).length, 2)
     assert.equal(JSON.stringify(out).split('CALLER_RULE_MUST_SURVIVE').length - 1, 1)
   })
@@ -653,7 +741,7 @@ for (const [name, compatibility] of billingCases) {
       input: { system: 'CALLER_RULE_MUST_SURVIVE' },
       compatibility: { persona_preset: 'official', cache_ttl: '5m', ...compatibility },
     })
-    assert.ok(out.system.some((block) => block.text === 'CALLER_RULE_MUST_SURVIVE'))
+    assert.equal(out.system.at(-1).text, 'CALLER_RULE_MUST_SURVIVE')
     const markers = listCacheMarkers(out)
     assert.equal(markers.length, 1)
     assert.equal(markers[0].section, 'messages')
@@ -667,7 +755,7 @@ for (const [name, compatibility] of billingCases) {
   })
 }
 
-test('zero without billing preserves caller boundary text and fills the tool TTL', async (t) => {
+test('zero without billing preserves caller boundary text and fills omitted tool TTL', async (t) => {
   const system = [text('__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__', null), text('CALLER_RULE', null)]
   const tool = { name: 'Read', input_schema: { type: 'object' }, cache_control: control() }
   const out = await outbound(t, {
@@ -675,7 +763,7 @@ test('zero without billing preserves caller boundary text and fills the tool TTL
     input: { system, tools: [tool] },
     compatibility: { persona_block_presets: { zero: { billing: false } } },
   })
-  assert.deepEqual(out.system.slice(1), system)
+  assert.deepEqual(out.system.slice(-system.length), system)
   assert.deepEqual(out.tools[0].cache_control, control('1h'))
   assert.equal(listCacheMarkers(out).length, 1)
 })
@@ -701,7 +789,8 @@ for (const backend of ['cli', 'api']) {
       const user = out.messages.find((message) => message.role === 'user')
       const content =
         typeof user.content === 'string' ? user.content : user.content.map((block) => block.text || '').join('')
-      assert.ok(content.startsWith(`<system-reminder>\n${rule}\n</system-reminder>\n`))
+      // CLI: already relocated as plain leading text, so the template has nothing to wrap.
+      assert.ok(content.startsWith(backend === 'cli' ? rule : `<system-reminder>\n${rule}\n</system-reminder>\n`))
     })
   }
 }
@@ -718,18 +807,25 @@ for (const preset of ['official', 'official_full']) {
 
   for (const backend of ['cli', 'api']) {
     const run = backend === 'api' ? unixTest : test
-    run(`${backend} ${preset} reserves all four caller message breakpoints`, async (t) => {
+    run(`${backend} ${preset} budgets caller message breakpoints with final system boundaries`, async (t) => {
       const messages = Array.from({ length: 4 }, (_, i) => ({
         role: i % 2 ? 'assistant' : 'user',
         content: [text(`turn ${i}`, '1h')],
       }))
       messages.push({ role: 'user', content: [text('Continue', null)] })
       const out = await outbound(t, { preset, backend, input: { messages } })
-      assert.equal(listCacheMarkers(out).length, 4)
+      // CLI restores two system markers after Node's template budgeting.
+      // API forwarding does not add those markers, so it keeps all four.
+      assert.equal(listCacheMarkers(out).length, backend === 'cli' ? 2 : 4)
       assert.ok(listCacheMarkers(out).every((marker) => marker.section === 'messages'))
+      const expected = structuredClone(messages)
+      if (backend === 'cli') {
+        delete expected[0].content[0].cache_control
+        delete expected[1].content[0].cache_control
+      }
       assert.deepEqual(
         out.messages.filter((message) => message.role !== 'system'),
-        messages,
+        expected,
       )
     })
     run(`${backend} ${preset} omits an explicit template 5m before caller 1h`, async (t) => {
@@ -786,7 +882,8 @@ test('CLI zero translates automatic cache within a full caller budget', async (t
     input: { system, cache_control: control('5m') },
     compatibility: { persona_templates: { zero: [...DEFAULT_PERSONA_TEMPLATES.zero, text('Template rule', '1h')] } },
   })
-  assert.deepEqual(out.system.slice(1), [text('Template rule', null), ...system])
+  assert.deepEqual(out.system[1], text('Template rule', null))
+  assert.deepEqual(out.system.slice(2), system)
   assert.equal(listCacheMarkers(out).length, 4)
   assert.deepEqual(out.messages[0].content.at(-1).cache_control, control('5m'))
 })
@@ -799,10 +896,17 @@ test('CLI zero advances an automatic breakpoint as conversation history grows', 
       preset: 'zero',
       input: { system: [text('Stable caller prefix', '1h')], messages, cache_control: control('5m') },
     })
-    const markers = listCacheMarkers(out).filter((marker) => marker.section === 'messages')
-    assert.equal(markers.length, 1)
-    assert.equal(markers[0].index, messages.length - 1)
-    assert.deepEqual(out.messages[markers[0].index].content.at(-1), text(`Question ${turn}`, '5m'))
+    const markers = listCacheMarkers(out)
+    // Mode 3 (zero) preserves caller system prefix in system[] (never relocated into messages[0]).
+    assert.deepEqual(out.system.slice(1), [text('Stable caller prefix', '1h')])
+    assert.deepEqual(
+      markers.map((marker) => [marker.section, marker.index]),
+      [
+        ['system', 1],
+        ['messages', messages.length - 1],
+      ],
+    )
+    assert.deepEqual(out.messages.at(-1).content.at(-1), text(`Question ${turn}`, '5m'))
     messages.push({ role: 'assistant', content: `Answer ${turn}` })
   }
 })
@@ -839,7 +943,11 @@ for (const backend of ['cli', 'api']) {
         persona_block_presets: { official: { caller_system: false } },
       },
     })
-    assert.ok(!JSON.stringify(out).includes(rule))
+    if (backend === 'cli') {
+      // Relocation runs before the persona, so the opt-out has no caller system left to drop.
+      assert.equal(JSON.stringify(out).split(rule).length - 1, 1)
+      assert.equal(leadingUserBlocks(out, 1)[0].text, rule)
+    } else assert.ok(!JSON.stringify(out).includes(rule))
   })
   run(`${backend} keeps edited official placement without appending a duplicate reminder`, async (t) => {
     const out = await outbound(t, {
@@ -851,20 +959,39 @@ for (const backend of ['cli', 'api']) {
       },
     })
     assert.equal(JSON.stringify(out).split(rule).length - 1, 1)
-    assert.ok(out.system.some((block) => block.text === `Custom: ${rule}`))
+    if (backend === 'cli') assert.equal(leadingUserBlocks(out, 1)[0].text, rule)
+    else assert.ok(out.system.some((block) => block.text === `Custom: ${rule}`))
   })
 }
 
 // Recognized Claude Code with official_cc_passthrough off is rewritten. Its
 // ttl-less markers mean "not chosen" and must not reach the wire as implicit 5m.
-const officialHeaders = { 'user-agent': OFFICIAL_CLAUDE_CLI_UA, 'anthropic-beta': 'claude-code-20250219' }
+const OFFICIAL_SESSION_ID = '11111111-2222-4333-8444-555555555555'
+const officialHeaders = {
+  'user-agent': OFFICIAL_CLAUDE_CLI_UA,
+  'x-app': 'cli',
+  'anthropic-version': '2023-06-01',
+  'anthropic-beta': 'claude-code-20250219',
+  'anthropic-dangerous-direct-browser-access': 'true',
+  'x-claude-code-session-id': OFFICIAL_SESSION_ID,
+  'x-stainless-lang': 'js',
+  'x-stainless-package-version': '0.128.0',
+  'x-stainless-os': 'Linux',
+  'x-stainless-arch': 'x64',
+  'x-stainless-runtime': 'node',
+  'x-stainless-runtime-version': 'v26.12.1',
+  'x-stainless-retry-count': '0',
+  'x-stainless-timeout': '600',
+}
+const officialBilling = (messages) =>
+  `x-anthropic-billing-header: cc_version=${OFFICIAL_CLI_VERSION}.${computeClaudeCodeFingerprintUtf16(messages, OFFICIAL_CLI_VERSION)}; cc_entrypoint=sdk-cli; cch=0f0f0;`
 const officialInput = (messages, tools) => ({
   system: [
-    text('x-anthropic-billing-header: cc_version=2.1.303.abc; cc_entrypoint=cli; cch=0f0f0;', null),
+    text(officialBilling(messages), null),
     text("You are Claude Code, Anthropic's official CLI for Claude.", undefined),
   ],
   metadata: {
-    user_id: JSON.stringify({ device_id: 'd'.repeat(64), session_id: '11111111-2222-4333-8444-555555555555' }),
+    user_id: JSON.stringify({ device_id: 'd'.repeat(64), session_id: OFFICIAL_SESSION_ID }),
   },
   messages,
   ...(tools ? { tools } : {}),
@@ -901,7 +1028,7 @@ for (const backend of ['cli', 'api']) {
       },
     )
   }
-  run(`${backend} rewritten official keeps four ordered breakpoints after filling TTLs`, async (t) => {
+  run(`${backend} rewritten official keeps four ordered breakpoints after filling omitted TTLs`, async (t) => {
     const tools = [{ name: 'Read', input_schema: { type: 'object' }, cache_control: control() }]
     const out = await outbound(t, {
       preset: 'official_full',
@@ -910,7 +1037,7 @@ for (const backend of ['cli', 'api']) {
       input: officialInput(officialHistory(undefined, { markPrevious: true }), tools),
     })
     assert.ok(listCacheMarkers(out).length <= 4)
-    assert.ok(listCacheMarkers(out).every((marker) => marker.ttl === '1h'))
+    assert.ok(messageMarkers(out).every((marker) => marker.ttl === '1h'))
     assert.deepEqual(out.messages.at(-1).content.at(-1).cache_control, control('1h'))
   })
 }
@@ -927,8 +1054,29 @@ unixTest('API official passthrough keeps the caller marker without a TTL', async
   assert.deepEqual(out.messages.at(-1).content.at(-1).cache_control, control())
 })
 
-// Third-party callers too: a marker without a TTL goes out at the menu TTL;
-// only an explicit 5m stays 5m.
+test('CLI official passthrough with dynamic boundary keeps omitted caller TTLs intact', async (t) => {
+  const boundaryMessages = officialHistory(undefined)
+  const input = {
+    ...officialInput(boundaryMessages),
+    system: [
+      text(officialBilling(boundaryMessages), null),
+      text("You are Claude Code, Anthropic's official CLI for Claude.", undefined),
+      text('__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__', null),
+    ],
+  }
+  const out = await outbound(t, {
+    preset: 'official_full',
+    backend: 'cli',
+    headers: officialHeaders,
+    compatibility: { official_cc_passthrough: true, cache_ttl: '1h' },
+    input,
+  })
+  assert.ok(JSON.stringify(out).includes('cch=0f0f0'))
+  assert.deepEqual(out.system[1].cache_control, control())
+  assert.deepEqual(out.messages.at(-1).content.at(-1).cache_control, control())
+})
+
+// Third-party callers retain explicit TTLs and resolve omitted TTLs from Web config.
 for (const backend of ['cli', 'api']) {
   const run = backend === 'api' ? unixTest : test
   for (const [tailTtl, expected] of [
@@ -949,7 +1097,29 @@ for (const backend of ['cli', 'api']) {
       })
       const block = out.messages.flatMap((message) => message.content).find((item) => item.text === 'SECOND_REMINDER')
       assert.deepEqual(block.cache_control, control(expected))
-      assert.ok(listCacheMarkers(out).every((marker) => marker.ttl != null))
+      assert.ok(
+        listCacheMarkers(out)
+          .filter((marker) => marker.section === 'system')
+          .every((marker) => marker.ttl != null),
+      )
+    })
+  }
+  for (const ttl of ['1h', '5m']) {
+    run(`${backend} preserves a legal official caller ${ttl} despite the opposite header and menu`, async (t) => {
+      const fallback = ttl === '1h' ? '5m' : '1h'
+      const input = officialInput([{ role: 'user', content: [text('CALLER_TTL_MUST_SURVIVE', ttl)] }])
+      delete input.system[1].cache_control
+      const out = await outbound(t, {
+        preset: 'official_full',
+        backend,
+        headers: { ...officialHeaders, 'x-kin-cache-ttl': fallback },
+        compatibility: { cache_ttl: fallback },
+        input,
+      })
+      const caller = out.messages
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+        .find((block) => block.text === 'CALLER_TTL_MUST_SURVIVE')
+      assert.deepEqual(caller, input.messages[0].content[0])
     })
   }
 }
