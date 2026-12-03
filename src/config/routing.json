@@ -3,8 +3,19 @@
     "enabled": true,
     "mode": "conversation",
     "ttl_seconds": 86400,
-    "header_keys": ["x-session-id", "x-conversation-id", "x-claude-code-session-id", "session-id", "thread-id"],
-    "body_keys": ["conversation_id", "session_id", "thread_id", "prompt_cache_key"],
+    "header_keys": [
+      "x-session-id",
+      "x-conversation-id",
+      "x-claude-code-session-id",
+      "session-id",
+      "thread-id"
+    ],
+    "body_keys": [
+      "conversation_id",
+      "session_id",
+      "thread_id",
+      "prompt_cache_key"
+    ],
     "outbound_session": "rebuild"
   },
   "concurrency": {
@@ -99,14 +110,32 @@
     "catalog_client_version": "auto",
     "user_agent": "codex_cli_rs/0.160.0 (linux x86_64)",
     "upstream_transport": "prefer_websocket",
-    "websocket": { "enabled": true },
-    "client_features": { "enabled": false },
-    "analytics": { "enabled": false },
+    "websocket": {
+      "enabled": true
+    },
+    "client_features": {
+      "enabled": false
+    },
+    "analytics": {
+      "enabled": false
+    },
     "protocols": {
-      "openai.responses": { "mode": "native", "enabled": true },
-      "openai.chat": { "mode": "convert", "enabled": true },
-      "openai.completions": { "mode": "convert", "enabled": true },
-      "anthropic.messages": { "mode": "reject", "enabled": false }
+      "openai.responses": {
+        "mode": "native",
+        "enabled": true
+      },
+      "openai.chat": {
+        "mode": "convert",
+        "enabled": true
+      },
+      "openai.completions": {
+        "mode": "convert",
+        "enabled": true
+      },
+      "anthropic.messages": {
+        "mode": "reject",
+        "enabled": false
+      }
     },
     "convert": {
       "chat_to_codex": true,
@@ -125,15 +154,21 @@
       "max_concurrency": 2,
       "max_rpm": 0,
       "max_sessions": 0
+    },
+    "model_mappings": {
+      "codex-auto-review": "gpt-6-luna"
     }
   },
-
   "compatibility": {
     "persona_preset": "official_full",
     "overlay_preset": "off",
     "persona_park": false,
     "cache_ttl": "1h",
-    "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
+    "min_max_tokens": {
+      "enabled": true,
+      "value": 128,
+      "mode": "floor"
+    }
   },
   "official_cc": {
     "enabled": true,
@@ -147,11 +182,12 @@
     "resident": false,
     "inference": "cli-hop"
   },
-
   "usage_probe": {
     "enabled": false,
     "interval_sec": 60,
     "stale_sec": 300,
+    "reset_delay_sec": 0,
+    "reset_jitter_sec": 0,
     "run_on_start": true,
     "concurrency": 2,
     "timeout_ms": 60000
@@ -167,22 +203,33 @@
     "intercept_warmup": true,
     "fail_closed": true,
     "run_on_start": true,
+    "probe_all_slots": false,
+    "concurrency": 2,
     "real": {
       "model": "claude-haiku-4-5",
       "prompt": "hello",
       "max_tokens": 64,
       "timeout_ms": 60000,
       "outbound_mode": "official",
-      "vm_ids": []
+      "vm_ids": [],
+      "openai_model": ""
     },
     "match": {
       "max_tokens": 32,
       "max_prompt_chars": 16,
-      "prompts": ["hi", "hello", "ping", "test", "健康"],
+      "prompts": [
+        "hi",
+        "hello",
+        "ping",
+        "test",
+        "健康"
+      ],
       "require_no_system": true,
       "require_no_tools": true,
       "require_single_user": true,
       "skip_official": true,
+      "allow_missing_max_tokens": true,
+      "sub2api_account_test": true,
       "ua_regex": ""
     }
   },
@@ -202,7 +249,8 @@
       "revoked": true,
       "invalid": true,
       "account_down": false,
-      "account_up": false
+      "account_up": false,
+      "vm_down": true
     },
     "email": {
       "enabled": false,

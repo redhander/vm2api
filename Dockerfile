@@ -10,6 +10,7 @@ COPY web/ ./
 RUN pnpm build
 
 FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS helpers
+ARG GOPROXY=https://proxy.golang.org,direct
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
 COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
